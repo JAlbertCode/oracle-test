@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Revenue Proof</title>
+<style>
+  :root {
+    --bg: #f5f5f7; --card: #ffffff; --text: #16161d; --muted: #62626e; --faint: #8a8a96;
+    --line: #e2e2e8; --accent: #2b38ff; --accent-text: #ffffff; --accent-soft: #eef0ff;
+    --ok: #0a7a3b; --ok-soft: #e9f7ef; --warn: #8a5a00; --warn-soft: #fff6e0; --err: #b42318; --err-soft: #fdecea;
+    --radius: 12px; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0c0c12; --card: #16161f; --text: #ececf2; --muted: #a3a3b0; --faint: #7c7c88;
+      --line: #2a2a37; --accent: #6b77ff; --accent-text: #0c0c12; --accent-soft: #1d2040;
+      --ok: #4ad08a; --ok-soft: #10261a; --warn: #f2b84b; --warn-soft: #2a2010; --err: #ff7a6b; --err-soft: #2c1412;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  header, main { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
+  header { padding-top: 36px; padding-bottom: 20px; }
+  h1 { font-size: 24px; line-height: 1.25; margin: 0 0 6px; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--muted); max-width: 62ch; }
+  main { display: grid; gap: 16px; grid-template-columns: 1fr; padding-bottom: 48px; }
+  @media (min-width: 880px) { main { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: start; } }
+  section, aside > div { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); min-width: 0; }
+  aside { display: grid; gap: 16px; min-width: 0; }
+  aside > div { padding: 20px; }
+
+  .step { padding: 20px; border-top: 1px solid var(--line); }
+  .step:first-child { border-top: 0; }
+  .step[aria-disabled="true"] > :not(.step-head) { display: none; }
+  .step[aria-disabled="true"] .step-head { opacity: .55; }
+  .step-head { display: flex; align-items: center; gap: 12px; }
+  .num { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center;
+    font-size: 13px; font-weight: 700; background: var(--accent-soft); color: var(--accent); }
+  .step.done .num { background: var(--ok-soft); color: var(--ok); }
+  h2 { font-size: 16px; margin: 0; }
+  h3 { font-size: 14px; margin: 0 0 10px; }
+  .step-body { margin-top: 14px; }
+  .muted { color: var(--muted); }
+  .small { font-size: 13px; }
+  p { margin: 0 0 12px; }
+
+  button, .button { font: inherit; font-weight: 600; border-radius: 9px; min-height: 44px; padding: 10px 16px;
+    cursor: pointer; border: 1px solid transparent; text-decoration: none; display: inline-flex; align-items: center;
+    justify-content: center; gap: 8px; }
+  .primary { background: var(--accent); color: var(--accent-text); }
+  .secondary { background: transparent; color: var(--text); border-color: var(--line); }
+  .link { background: none; border: 0; color: var(--accent); padding: 0; min-height: 0; font-weight: 600; }
+  button:disabled { opacity: .55; cursor: default; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .wide { width: 100%; }
+
+  .chosen { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; }
+
+  .chip { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; padding: 4px 10px;
+    border-radius: 999px; background: var(--warn-soft); color: var(--warn); margin-bottom: 12px; }
+  .chip.ok { background: var(--ok-soft); color: var(--ok); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+
+  .picks { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; padding: 0; border: 0; min-width: 0; }
+  .picks button { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+  .picks button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .row input { flex: 1 1 140px; width: auto; }
+  .note.bad { color: var(--err); }
+  .note { display: block; min-height: 20px; margin: 8px 0 4px; font-size: 14px; color: var(--ok); }
+
+  label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  input { width: 100%; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg);
+    color: var(--text); font: inherit; min-height: 44px; }
+  .hint { font-size: 13px; color: var(--muted); margin: 6px 0 16px; }
+
+  .result { margin-top: 16px; padding: 16px; border-radius: 10px; border: 1px solid var(--line); }
+  .result.offer { border-color: var(--ok); background: var(--ok-soft); }
+  .result strong { display: block; font-size: 18px; margin-bottom: 4px; }
+  .result .small { margin: 8px 0 0; }
+  .msg { margin-top: 12px; font-size: 14px; }
+  .msg.err { color: var(--err); background: var(--err-soft); padding: 10px 12px; border-radius: 9px; }
+  .busy { display: none; align-items: center; gap: 10px; margin-top: 12px; color: var(--muted); font-size: 14px; }
+  .busy.on { display: flex; }
+  .spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent);
+    animation: spin .8s linear infinite; flex: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:last-child, td:last-child { padding-right: 0; }
+  th { color: var(--muted); font-weight: 500; font-size: 13px; }
+  tr.hit td { color: var(--ok); font-weight: 600; }
+  tr.mine td:first-child { font-weight: 600; }
+  .scroll { overflow-x: auto; }
+  .private { margin: 0; padding-left: 18px; }
+  .private li { margin-bottom: 8px; }
+  .private li:last-child { margin-bottom: 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Prove revenue without revealing it</h1>
+  <p>A Stripe test business proves which revenue tier it clears. Two witnesses attest its balance, a Midnight contract checks the tier privately, and only the tier is recorded.</p>
+</header>
+
+<main>
+  <section aria-label="Steps">
+    <div class="step" id="s1">
+      <div class="step-head"><span class="num" aria-hidden="true">1</span><h2>Choose a test business</h2></div>
+      <div class="step-body">
+        <div id="signin">
+          <p class="muted small">Sign in on Stripe's page and pick the test business to use.</p>
+          <a class="button primary" href="/oauth/start">Connect with Stripe</a>
+        </div>
+        <div id="choose" hidden>
+          <div class="msg err" id="choose-note" role="alert" hidden></div>
+          <p class="muted small">Create a test business at $0 that the demo sets up for payments, or connect a different one.</p>
+          <div class="actions">
+            <button type="button" class="primary" id="new">New test business</button>
+            <a class="button secondary" href="/oauth/start">Connect a different business</a>
+            <button type="button" class="link" id="signout">Sign out</button>
+          </div>
+        </div>
+        <div class="chosen" id="chosen" hidden>
+          <span><span class="muted small">Using</span><br><strong id="chosen-name"></strong></span>
+          <button type="button" class="link" id="change">Change</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="step" id="s2" aria-disabled="true">
+      <div class="step-head"><span class="num" aria-hidden="true">2</span><h2>Give it revenue</h2></div>
+      <div class="step-body">
+        <output class="chip" id="ready" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="ready-text">Checking with Stripe...</span></output>
+        <p class="muted small">Add test payments to this business, or refund some to lower its balance. Each preset brings a new business, at $0, to that tier. Your platform pays Stripe's fees, so the business keeps the full amount.</p>
+        <fieldset class="picks" id="picks" aria-label="Amount presets"></fieldset>
+        <label for="amount">Amount (USD)</label>
+        <div class="row">
+          <input id="amount" type="number" min="1" step="1000" inputmode="numeric">
+          <button type="button" class="primary" id="add">Add</button>
+          <button type="button" class="secondary" id="refund">Refund</button>
+        </div>
+        <output class="note" id="pay-note" aria-live="polite"></output>
+      </div>
+    </div>
+
+    <div class="step" id="s3" aria-disabled="true">
+      <div class="step-head"><span class="num" aria-hidden="true">3</span><h2>Prove revenue</h2></div>
+      <div class="step-body">
+        <label for="name">Public name for the offer</label>
+        <input id="name" maxlength="32" autocomplete="organization">
+        <p class="hint">Anyone reading the contract sees this name next to the offer. It is not linked to the Stripe account.</p>
+        <button type="button" class="primary wide" id="prove">Prove revenue</button>
+        <output class="busy" id="busy" aria-live="polite"><span class="spinner" aria-hidden="true"></span><span>Two witnesses are fetching the balance from Stripe and the attestors are signing. About 15 seconds.</span></output>
+        <div id="result" aria-live="polite"></div>
+      </div>
+    </div>
+    <div class="msg" id="msg" role="alert" style="margin: 0 20px 20px" hidden></div>
+  </section>
+
+  <aside>
+    <div>
+      <h3>Tiers</h3>
+      <div class="scroll">
+        <table id="tiers"><thead><tr><th>Revenue</th><th>Advance up to</th><th>Flat fee</th></tr></thead><tbody></tbody></table>
+      </div>
+    </div>
+    <div>
+      <h3>What everyone sees</h3>
+      <p class="muted small">The contract's public record of offers. No revenue figures, no Stripe accounts.</p>
+      <div class="scroll">
+        <table id="ledger" hidden><thead><tr><th>Name</th><th>Advance up to</th><th>Fee</th><th>Proved</th></tr></thead><tbody></tbody></table>
+      </div>
+      <p class="muted small" id="ledger-empty">No offers yet.</p>
+    </div>
+    <div>
+      <h3>What stays private</h3>
+      <ul class="private small">
+        <li><strong>The balance.</strong> Never shown here or stored. The witnesses and attestors see the figure, not whose it is.</li>
+        <li><strong>The Stripe account.</strong> Stays with this local server; the page and the contract never get its id.</li>
+        <li><strong>Keys.</strong> Your platform key never leaves this machine except to Stripe, hidden from the witnesses.</li>
+      </ul>
+    </div>
+  </aside>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const usd = (n) => `$${Number(n).toLocaleString()}`;
+  const pct = (bps) => `${bps / 100}%`;
+  const FRESH_FOR_S = 24 * 3600; // a proof is a snapshot; older offers count as out of date
+  const age = (at) => {
+    const s = Math.max(0, Math.floor(Date.now() / 1000) - at);
+    if (s < 90) return 'just now';
+    if (s < 5400) return `${Math.round(s / 60)} min ago`;
+    if (s < 172800) return `${Math.round(s / 3600)} h ago`;
+    return `${Math.round(s / 86400)} days ago`;
+  };
+  const stale = (at) => Math.floor(Date.now() / 1000) - at > FRESH_FOR_S;
+
+  let current = null;
+  let result = null;
+  let amount = null;
+  let readyTimer = null;
+
+  async function api(path, body) {
+    const opts = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
+    const res = await fetch(path, opts);
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || `Request failed (${res.status})`);
+    return json;
+  }
+
+  function showError(text) {
+    $('msg').hidden = !text;
+    $('msg').className = 'msg err';
+    $('msg').textContent = text || '';
+  }
+
+  async function run(button, task) {
+    showError('');
+    button.disabled = true;
+    try {
+      return await task();
+    } catch (e) {
+      showError(e.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function render(s) {
+    current = s;
+    const b = s.business;
+    const mine = b ? s.offers.find((o) => o.name === b.name) : null;
+    const hit = mine ? s.tiers.find((t) => t.maxAdvance === mine.maxAdvance && t.feeBps === mine.feeBps) : null;
+
+    $('tiers').tBodies[0].innerHTML = s.tiers
+      .map((t) => `<tr class="${t === hit ? 'hit' : ''}"><td>${usd(t.minRevenue)}+</td><td>${usd(t.maxAdvance)}</td><td>${pct(t.feeBps)}</td></tr>`)
+      .join('');
+
+    $('signin').hidden = s.signedIn;
+    $('choose').hidden = !s.signedIn || Boolean(b);
+    $('chosen').hidden = !b;
+    $('s1').classList.toggle('done', Boolean(b));
+    $('s2').setAttribute('aria-disabled', String(!b));
+    $('s3').setAttribute('aria-disabled', String(!b));
+    if (b) {
+      $('chosen-name').textContent = b.display;
+      if (document.activeElement !== $('name')) $('name').value = b.name;
+    }
+
+    if (!amount) amount = s.tiers.at(-1).minRevenue;
+    $('picks').innerHTML = s.tiers
+      .slice()
+      .reverse()
+      .map((t) => {
+        const add = t.minRevenue;
+        return `<button type="button" class="secondary" data-amount="${add}" aria-pressed="${add === amount}">${usd(t.minRevenue)} tier</button>`;
+      })
+      .join('');
+    if (document.activeElement !== $('amount')) $('amount').value = amount;
+
+    const r = $('result');
+    if (mine) {
+      r.innerHTML = `<div class="result offer"><strong>Up to ${usd(mine.maxAdvance)} at a ${pct(mine.feeBps)} flat fee</strong>`
+        + `${esc(mine.name)} cleared the ${hit ? usd(hit.minRevenue) : ''} tier. Repays ${usd(Math.round(mine.maxAdvance * (1 + mine.feeBps / 10000)))} on the full advance.`
+        + `<p class="small muted">Proved ${age(mine.at)}. ${stale(mine.at) ? 'Out of date: prove again before relying on it.' : 'A snapshot of the balance then; prove again after it changes.'}</p></div>`;
+      $('prove').textContent = 'Prove again';
+    } else if (b && (result === 'not-qualified' || result === 'removed')) {
+      r.innerHTML = `<div class="result"><strong>Not qualified yet</strong>`
+        + `The balance is below the lowest tier (${usd(s.tiers.at(-1).minRevenue)})${result === 'removed' ? ', so the earlier offer was removed' : ''}. The proof worked and the figure was never revealed.`
+        + `<p class="small muted">Add revenue in step 2, then prove again.</p></div>`;
+      $('prove').textContent = 'Prove again';
+    } else {
+      r.innerHTML = '';
+      $('prove').textContent = 'Prove revenue';
+    }
+
+    const rows = s.offers
+      .map((o) => `<tr class="${mine && o === mine ? 'mine' : ''}"><td>${esc(o.name)}</td><td>${usd(o.maxAdvance)}</td><td>${pct(o.feeBps)}</td><td>${age(o.at)}${stale(o.at) ? ' (old)' : ''}</td></tr>`)
+      .join('');
+    $('ledger').tBodies[0].innerHTML = rows;
+    $('ledger').hidden = !s.offers.length;
+    $('ledger-empty').hidden = Boolean(s.offers.length);
+  }
+
+  function watchReady() {
+    clearTimeout(readyTimer);
+    if (!current?.business) return;
+    const check = async () => {
+      const { ready, why } = await api('/api/ready').catch((e) => ({ ready: false, why: e.message }));
+      $('ready').classList.toggle('ok', ready);
+      $('ready-text').textContent = ready ? 'Ready for test payments' : why || 'Checking with Stripe...';
+      if (!ready && current?.business) readyTimer = setTimeout(check, 5000);
+    };
+    $('ready').classList.remove('ok');
+    $('ready-text').textContent = 'Checking with Stripe...';
+    check();
+  }
+
+  function chooseNote(text) {
+    $('choose-note').hidden = !text;
+    $('choose-note').textContent = text || '';
+  }
+
+  function chose(s) {
+    chooseNote('');
+    result = null;
+    $('pay-note').textContent = '';
+    render(s);
+    watchReady();
+  }
+
+  $('new').onclick = () => {
+    $('new').textContent = 'Creating with Stripe...';
+    run($('new'), async () => chose(await api('/api/new', {}))).finally(() => ($('new').textContent = 'New test business'));
+  };
+  $('change').onclick = () =>
+    run($('change'), async () => {
+      clearTimeout(readyTimer);
+      result = null;
+      render(await api('/api/disconnect', {}));
+    });
+  $('picks').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-amount]');
+    if (!btn) return;
+    amount = Number(btn.dataset.amount);
+    render(current);
+  });
+  $('amount').addEventListener('input', () => (amount = Number($('amount').value) || amount));
+  const pay = (action, button) => {
+    $('pay-note').textContent = '';
+    const idle = button.textContent;
+    button.textContent = action === 'add' ? 'Adding...' : 'Refunding...';
+    $('pay-note').classList.remove('bad');
+    button.disabled = true;
+    (async () => {
+      const r = await api('/api/payments', { action, dollars: $('amount').value });
+      $('pay-note').textContent =
+        action === 'add'
+          ? `Added ${usd(r.added / 100)} in ${r.payments} test payment${r.payments === 1 ? '' : 's'}. Now prove it in step 3.`
+          : r.refunded > 0
+            ? `Refunded ${usd(r.refunded / 100)}. Now prove again in step 3.`
+            : 'There was nothing left to refund.';
+    })()
+      .catch((e) => {
+        // Show a refusal next to the buttons, where the person is looking.
+        $('pay-note').classList.add('bad');
+        $('pay-note').textContent = e.message;
+      })
+      .finally(() => {
+        button.textContent = idle;
+        button.disabled = false;
+      });
+  };
+  $('add').onclick = () => pay('add', $('add'));
+  $('refund').onclick = () => pay('refund', $('refund'));
+  $('signout').onclick = () =>
+    run($('signout'), async () => {
+      clearTimeout(readyTimer);
+      result = null;
+      render(await api('/api/signout', {}));
+    });
+  $('prove').onclick = () => {
+    $('busy').classList.add('on');
+    run($('prove'), async () => {
+      const s = await api('/api/prove', { name: $('name').value });
+      result = s.result;
+      render(s);
+    }).finally(() => $('busy').classList.remove('on'));
+  };
+
+  const params = new URLSearchParams(location.search);
+  if (params.get('approved') === 'unusable') {
+    chooseNote(
+      "The business you approved on Stripe can't take payments, and the demo can't set it up because the demo didn't create it. Create a new test business, or connect a different one.",
+    );
+    history.replaceState(null, '', '/');
+  }
+  if (params.get('error')) {
+    showError(params.get('error'));
+    history.replaceState(null, '', '/');
+  }
+  api('/api/state').then((s) => {
+    render(s);
+    if (s.business) watchReady();
+  }, (e) => showError(e.message));
+</script>
+</body>
+</html>

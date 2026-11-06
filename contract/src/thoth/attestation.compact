@@ -1,0 +1,247 @@
+// Thoth attestation module: verifies an N-of-M attested `Claim`, rejects
+// replays and out-of-window claims, and vaults it under
+// `persistentCommit(claim, rand)`. The registry counts the signatures that
+// verify; this module applies the threshold #N and defines the signed message.
+//
+// Wire layout (buildMessage), K = 14 + 2*V + 2*B fields:
+//   [ version,
+//     appId[0..16] as Uint<128>, appId[16..32] as Uint<128>,
+//     policyHash[0..16] as Uint<128>, policyHash[16..32] as Uint<128>,
+//     windowStart, windowEnd,
+//     subjectHash[0..16] as Uint<128>, subjectHash[16..32] as Uint<128>,
+//     holder[0..16] as Uint<128>, holder[16..32] as Uint<128>,
+//     salt[0..16] as Uint<128>, salt[16..32] as Uint<128>,
+//     B as Field,
+//     present[0] as Field, ..., present[V-1] as Field,
+//     bytePresent[0] as Field, ..., bytePresent[B-1] as Field,
+//     values[0] as Field, ..., values[V-1] as Field,
+//     byteHalves[0] as Field, ..., byteHalves[B-1] as Field ]
+// Byte ranges are half-open (appId[0..16] is bytes 0-15). Each 32-byte field
+// is split in two halves so every byte is signed; a 16-byte half is read
+// little-endian (byte 0 least significant) when cast to Uint<128>, the
+// runtime's `convertBytesToUint` convention, which `claimToMessage` in
+// `@thoth/core/claim` mirrors. The header signs B because K alone fixes only
+// 2*V + 2*B: two layouts (V=3, B=4 and V=1, B=6) share a length, and a message
+// signed under one must fail verification under the other.
+//
+// Module parameters (import "attestation"<K, V, B, N, M>), fixed when a
+// contract embeds the module:
+//   #K — signed-message length in fields, per the layout above.
+//   #V — number of numeric value slots (Claim.values: Vector<V, Uint<64>>).
+//   #B — number of byte halves (Claim.byteHalves: Vector<B, Bytes<16>>): two
+//        adjacent halves per 32-byte byte value, so B = 2W and B must be even.
+//        Compact cannot assert evenness (no static assert, and a vector size
+//        cannot be B/2): an odd #B compiles, then rejects every claim. B = 0 is
+//        the numeric-only layout. The client's byteSlots counts slots, so
+//        byteSlots: 1 pairs with #B = 2.
+//   #N — the threshold: at least #N of the #M signatures must verify.
+//   #M — number of signature slots, the registry's key count.
+pragma language_version >= 0.22;
+
+module attestation<#K, #V, #B, #N, #M> {
+  import CompactStandardLibrary;
+  import "attestor_registry"<M, K> prefix Registry_;
+
+  export struct ClaimEntry {
+    holder: Field;
+    windowStart: Uint<32>;
+    windowEnd: Uint<32>;
+  }
+
+  export struct Claim {
+    version: Uint<8>; // wire version (1)
+    appId: Bytes<32>; // the app the claim is for
+    policyHash: Bytes<32>; // hash of the policy the attestors enforced
+    windowStart: Uint<32>; // Unix seconds the attestor's observation began (ADR 0005)
+    windowEnd: Uint<32>; // Unix seconds the attestor's observation ended
+    subjectHash: Bytes<32>; // circuit hash of what the claim is about (ADR 0001)
+    holder: Bytes<32>; // per-claim commitment of the caller secret (ADR 0004)
+    salt: Bytes<32>; // secret the attestors derive from the evidence; keys the nullifier (ADR 0012)
+    present: Vector<V, Boolean>; // present[i] = values[i] was measured, even if 0
+    bytePresent: Vector<B, Boolean>; // one flag per half; an honest claim gives both halves of a value the same flag
+    values: Vector<V, Uint<64>>; // positional numeric values; 0 is a valid measured value
+    byteHalves: Vector<B, Bytes<16>>; // [b0[0..16], b0[16..32], b1[0..16], ...]
+  }
+
+  // Observation identity (ADR 0006). Holder and version are not hashed directly;
+  // the holder reaches it only through the kind's salt.
+  // The secret salt keeps the public nullifier from confirming guessed values (ADR 0012).
+  struct Observation {
+    appId: Bytes<32>;
+    policyHash: Bytes<32>;
+    subjectHash: Bytes<32>;
+    salt: Bytes<32>;
+    windowStart: Uint<32>;
+    windowEnd: Uint<32>;
+    values: Vector<V, Uint<64>>;
+    byteHalves: Vector<B, Bytes<16>>;
+    present: Vector<V, Boolean>;
+    bytePresent: Vector<B, Boolean>;
+  }
+
+  /// Seconds after `windowEnd` a claim stays submittable, sealed by the
+  /// top-level constructor. 0 does not disable the check: the claim must then
+  /// land inside its window.
+  export sealed ledger freshnessWindow: Uint<64>;
+  /// Longest accepted observation window in seconds, sealed by the top-level
+  /// constructor.
+  export sealed ledger maxWindow: Uint<64>;
+  /// Accepted policy hashes, sealed by the top-level constructor (ADR 0008).
+  export sealed ledger policyHashes: Set<Bytes<32>>;
+  export ledger claimsVault: Map<Bytes<32>, ClaimEntry>;
+  export ledger nullifiers: Set<Bytes<32>>;
+
+  witness getAttestationWitness(): [Claim, Vector<M, JubjubSchnorrSignature>, Bytes<32>];
+  witness getHolderSecret(): Bytes<32>;
+
+  /// The vault pseudonym of a holder secret: hashToCurve over the
+  /// domain-separated secret.
+  circuit deriveHolder(secret: Bytes<32>): Field {
+    return jubjubPointX(hashToCurve<Vector<2, Bytes<32>>>([pad(32, "thoth:holder:v1"), secret]));
+  }
+
+  /// Split 32 bytes into two 16-byte halves, each cast to a Field, so every
+  /// byte reaches the signed message (a single Field holds only 31 bytes).
+  circuit splitBytes(b: Bytes<32>): Vector<2, Field> {
+    return [(slice<16>(b, 0) as Uint<128>) as Field, (slice<16>(b, 16) as Uint<128>) as Field];
+  }
+
+  /// Cast one 16-byte half to a Field for the signed message.
+  circuit halfAsField(h: Bytes<16>): Field {
+    return (h as Uint<128>) as Field;
+  }
+
+  /// The flat signed message, per the wire layout in the file header. A #K
+  /// that does not match the layout is a compile error at specialization.
+  export pure circuit buildMessage(c: Claim): Vector<K, Field> {
+    const appId = splitBytes(c.appId);
+    const policyHash = splitBytes(c.policyHash);
+    const subjectHash = splitBytes(c.subjectHash);
+    const holder = splitBytes(c.holder);
+    const salt = splitBytes(c.salt);
+    const header: Vector<14, Field> =
+            [c.version as Field,
+             appId[0],
+             appId[1],
+             policyHash[0],
+             policyHash[1],
+             c.windowStart as Field,
+             c.windowEnd as Field,
+             subjectHash[0],
+             subjectHash[1],
+             holder[0],
+             holder[1],
+             salt[0],
+             salt[1],
+             B as Field,];
+    const presentFields: Vector<V, Field> = map((p: Boolean) => p as Field, c.present);
+    const bytePresentFields: Vector<B, Field> = map((p: Boolean) => p as Field, c.bytePresent);
+    const valuesFields: Vector<V, Field> = map((v: Uint<64>) => v as Field, c.values);
+    const byteFields: Vector<B, Field> = map(halfAsField, c.byteHalves);
+    return [...header, ...presentFields, ...bytePresentFields, ...valuesFields, ...byteFields];
+  }
+
+  /// The claim id `verifyAttestation` stores under. Exported pure so tests
+  /// can reproduce it.
+  export pure circuit computeId(claim: Claim, rand: Bytes<32>): Bytes<32> {
+    return persistentCommit<Claim>(claim, rand);
+  }
+
+  /// The vault pseudonym of a holder secret. Exported pure so tests can
+  /// reproduce it.
+  export pure circuit holderOf(secret: Bytes<32>): Field {
+    return deriveHolder(secret);
+  }
+
+  /// The per-claim holder commitment (ADR 0004). Its tag differs from
+  /// `deriveHolder`'s, so one secret yields unrelated values in the two roles.
+  /// Exported pure so `holderCommitmentOf` in `@thoth/core/claim-context` can
+  /// match it.
+  export pure circuit holderCommitment(secret: Bytes<32>): Bytes<32> {
+    return persistentHash<Vector<2, Bytes<32>>>([pad(32, "thoth:holder-commitment:v1"), secret]);
+  }
+
+  /// The nullifier `verifyAttestation` records: the hash of the claim's
+  /// observation identity. Exported pure so tests can reproduce it.
+  export pure circuit nullifierOf(claim: Claim): Bytes<32> {
+    return persistentHash<Observation>(
+             Observation { appId: claim.appId,
+                           policyHash: claim.policyHash,
+                           subjectHash: claim.subjectHash,
+                           salt: claim.salt,
+                           windowStart: claim.windowStart,
+                           windowEnd: claim.windowEnd,
+                           values: claim.values,
+                           byteHalves: claim.byteHalves,
+                           present: claim.present,
+                           bytePresent: claim.bytePresent }
+             );
+  }
+
+  /// Verify an attested claim and store it in the claims vault.
+  export circuit verifyAttestation(): [] {
+    const [claim, sigs, rand] = getAttestationWitness();
+    assert(claim.version == 1, "Unsupported claim version");
+    assert(policyHashes.member(disclose(claim.policyHash)), "Unaccepted policy");
+
+    const msg = buildMessage(claim);
+    assert(Registry_countValidSignatures(msg, sigs) >= (N as Uint<64>),
+           "Insufficient valid signatures"
+           );
+
+    const validSlots =
+            map((present: Boolean, value: Uint<64>) => present || value == 0,
+                claim.present,
+                claim.values);
+    assert(fold((valid: Boolean, slot: Boolean) => valid && slot, true, validSlots),
+           "Absent slot has nonzero value"
+           );
+
+    const zeroHalf = pad(16, "");
+    const validHalves =
+            map((present: Boolean, half: Bytes<16>) => present || half == zeroHalf,
+                claim.bytePresent,
+                claim.byteHalves);
+    assert(fold((valid: Boolean, slot: Boolean) => valid && slot, true, validHalves),
+           "Absent slot has nonzero value"
+           );
+
+    assert(claim.windowStart <= claim.windowEnd, "Window inverted");
+    assert(claim.windowEnd - claim.windowStart <= maxWindow, "Window too long");
+    assert(blockTimeGte(disclose(claim.windowStart as Uint<64>)), "Window in the future");
+    assert(blockTimeLt(disclose((claim.windowEnd + freshnessWindow) as Uint<64>)), "Window too old");
+
+    const secret = getHolderSecret();
+    assert(claim.holder == holderCommitment(secret), "Holder mismatch");
+
+    const nullifier = nullifierOf(claim);
+    assert(!nullifiers.member(disclose(nullifier)), "Observation replay");
+    nullifiers.insert(disclose(nullifier));
+
+    const id = persistentCommit<Claim>(claim, rand);
+    assert(!claimsVault.member(id), "Claim already accepted");
+    claimsVault.insert(
+      id,
+      ClaimEntry { holder: disclose(deriveHolder(secret)),
+                   windowStart: disclose(claim.windowStart),
+                   windowEnd: disclose(claim.windowEnd) }
+      );
+  }
+
+  /// Prove the caller owns a vaulted claim and return it for in-circuit
+  /// predicates (a byte value is
+  /// `Bytes[...c.byteHalves[2 * i], ...c.byteHalves[2 * i + 1]]`).
+  /// Consumes no nullifier, so opening is repeatable: "use once" is the app's
+  /// own state. Never re-export it as a top-level entry point: its return
+  /// value is tainted and would force a disclose that reveals every value.
+  export circuit openClaim(id: Bytes<32>): Claim {
+    const [claim,, commitRand] = getAttestationWitness();
+    const key = disclose(id);
+    assert(claimsVault.member(key), "Unknown claim");
+    assert(claimsVault.lookup(key).holder == disclose(deriveHolder(getHolderSecret())),
+           "Claim not bound to caller"
+           );
+    assert(persistentCommit<Claim>(claim, commitRand) == key, "Claim does not match id");
+    return claim;
+  }
+}

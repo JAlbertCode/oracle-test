@@ -1,0 +1,79 @@
+// Thoth attestor registry module: the app's M pinned attestor public keys and
+// `countValidSignatures` over a `Vector<K, Field>` message. It counts the
+// signatures that verify; the attestation module that embeds it defines the
+// message and applies the threshold.
+//
+// The keys are a sealed, unexported ledger that only `initRegistry` writes,
+// once, at deploy. Do not re-export `initRegistry`: a sealed field cannot be
+// written from an exported circuit, so that is a compile error.
+pragma language_version >= 0.22;
+
+module attestor_registry<#M, #K> {
+  import CompactStandardLibrary;
+
+  /// The M pinned attestor public keys.
+  sealed ledger keys: Vector<M, JubjubPoint>;
+
+  /// Whether `initRegistry` has run.
+  ledger initialized: Boolean;
+
+  /// Deploy-time witness providing the M attestor public keys.
+  witness seedKeys(): Vector<M, JubjubPoint>;
+
+  /// Pin the keys from the `seedKeys` witness. Rejects a second call and
+  /// duplicate keys (empty slots exempt), so the threshold counts distinct keys.
+  export circuit initRegistry(): [] {
+    assert(!initialized, "Registry already initialized");
+    initialized = true;
+    const ks: Vector<M, JubjubPoint> = seedKeys();
+    keys = disclose(ks);
+    assert(keysDistinct(ks), "Duplicate registry keys");
+  }
+
+  /// Whether one signature verifies against its registry slot.
+  circuit slotValid(
+            msg: Vector<K, Field>,
+            sig: JubjubSchnorrSignature,
+            pk: JubjubPoint,
+            slotEmpty: Boolean
+            ): Boolean {
+    if (slotEmpty) {
+      return false;
+    }
+    return jubjubSchnorrVerify<K>(msg, sig, pk);
+  }
+
+  /// Number of the M signatures that verify against their own slot:
+  /// `sigs[i]` against `keys[i]`.
+  export circuit countValidSignatures(
+                   msg: Vector<K, Field>,
+                   sigs: Vector<M, JubjubSchnorrSignature>
+                   ): Uint<64> {
+    const verdicts: Vector<M, Boolean> =
+            map((key: JubjubPoint, sig: JubjubSchnorrSignature) =>
+                slotValid(msg, sig, key, key == default<JubjubPoint>),
+                keys,
+                sigs);
+    return fold((acc: Uint<64>, ok: Boolean) => (acc + (ok ? 1 : 0)) as Uint<64>,
+                0 as Uint<64>,
+                verdicts);
+  }
+
+  /// How many slots of `ks` hold `k`. Empty slots count like any other, so a
+  /// truly empty key (the `default<JubjubPoint>` value) occurs once per
+  /// unfilled slot.
+  circuit keyCount(ks: Vector<M, JubjubPoint>, k: JubjubPoint): Uint<64> {
+    return fold((acc: Uint<64>, k2: JubjubPoint) => (acc + (k == k2 ? 1 : 0)) as Uint<64>,
+                0 as Uint<64>,
+                ks);
+  }
+
+  /// Whether every non-empty key occupies exactly one slot. Checked once at
+  /// deploy, so it costs nothing per claim.
+  export circuit keysDistinct(ks: Vector<M, JubjubPoint>): Boolean {
+    return fold((distinct: Boolean, k: JubjubPoint) =>
+                distinct && (k == default<JubjubPoint> || keyCount(ks, k) == 1),
+                true,
+                ks);
+  }
+}

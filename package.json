@@ -1,0 +1,32 @@
+{
+  "name": "oracle-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Stripe revenue gate on Midnight, attested with Thoth",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "compact": "compact compile +0.34.0 contract/src/revenue_gate.compact contract/src/managed/revenue_gate",
+    "compact:no-zk": "compact compile +0.34.0 --skip-zk contract/src/revenue_gate.compact contract/src/managed/revenue_gate",
+    "pretest": "node scripts/link-thoth.mjs && npm run compact:no-zk",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "lint:fix": "biome check . --write",
+    "dev": "node scripts/dev.mjs",
+    "predemo": "node scripts/link-thoth.mjs && npm run compact:no-zk",
+    "demo": "tsx demo/server.ts",
+    "postinstall": "node scripts/link-thoth.mjs"
+  },
+  "dependencies": {
+    "@midnight-ntwrk/compact-runtime": "0.19.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.10",
+    "@reclaimprotocol/attestor-core": "5.0.8",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "5.9.3",
+    "vitest": "4.1.11"
+  }
+}
