@@ -12,7 +12,11 @@
       "**",
       "!**/tsconfig*.json",
       "!**/node_modules/**/*",
-      "!contract/src/managed/**/*"
+      "!contract/src/managed/**/*",
+      "!network/.build/**/*",
+      "!network/.state/**/*",
+      "!.thoth/**/*",
+      "!.attestor-core/**/*"
     ]
   },
   "formatter": {
@@ -60,17 +64,5 @@
       "indentStyle": "space",
       "lineWidth": 120
     }
-  },
-  "overrides": [
-    {
-      "includes": ["**/*.test.ts", "sdk-tests/**", "contract/test/**"],
-      "linter": {
-        "rules": {
-          "suspicious": {
-            "noConsole": "off"
-          }
-        }
-      }
-    }
-  ]
+  }
 }

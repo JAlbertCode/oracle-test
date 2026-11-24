@@ -5,8 +5,10 @@
     "moduleResolution": "NodeNext",
     "strict": true,
     "skipLibCheck": true,
-    "noEmit": true,
-    "allowJs": true
+    "noEmit": true
   },
-  "include": ["contract/**/*.ts", "demo/**/*.ts"]
+  "include": [
+    "contract/**/*.ts",
+    "network/**/*.ts"
+  ]
 }

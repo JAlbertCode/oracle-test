@@ -1,3 +1,8 @@
 node_modules/
 contract/src/managed/
 .env
+network/.build/
+network/.state/
+.thoth/
+.attestor-core/
+web/dist/

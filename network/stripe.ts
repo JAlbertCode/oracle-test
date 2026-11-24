@@ -1,22 +1,15 @@
-// Minimal Stripe client for the demo: v1 form requests with the secret key as
-// HTTP Basic auth (as Stripe's docs show, `-u sk_test_...:`), and v2 JSON
-// requests for creating test businesses.
+// Minimal Stripe client: v1 form requests with the secret key as HTTP Basic
+// auth (as Stripe's docs show, `-u sk_test_...:`), and v2 JSON requests for
+// creating test businesses.
 
-// The demo server imports this module first, so .env is loaded here.
-try {
-  process.loadEnvFile(new URL('../.env', import.meta.url));
-} catch {
-  // No .env: the key must come from the shell environment.
-}
-
-export const basicAuth = (secretKey: string): string => `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`;
+const basicAuth = (secretKey: string): string => `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`;
 
 /**
  * A secret key, or a Connect platform's secret key acting for a connected
  * account through the `Stripe-Account` header (Stripe's documented way to call
  * the API for an account connected to the platform).
  */
-export type StripeAuth = string | { key: string; account?: string };
+type StripeAuth = string | { key: string; account?: string };
 
 /** The request headers that authenticate as `auth`. */
 export const authHeaders = (auth: StripeAuth): Record<string, string> => {
@@ -62,49 +55,7 @@ export const requireTestKey = (key: string | undefined): string => {
   return key;
 };
 
-/** Largest single test sale; bigger totals are split across several sales. */
-const MAX_SALE_CENTS = 50_000_00;
-const MIN_SALE_CENTS = 50; // Stripe's minimum USD charge
-const MAX_SALES_TOTAL = 5_000_000;
-
-/**
- * Create test-mode sales adding up to `dollars`, using Stripe's
- * pm_card_bypassPending test card so the funds land in the available balance.
- */
-export const createSales = async (
-  secretKey: StripeAuth,
-  dollars: number,
-): Promise<{ count: number; cents: number }> => {
-  if (!Number.isFinite(dollars) || dollars < 1) throw new Error('Enter an amount of at least $1');
-  if (dollars > MAX_SALES_TOTAL) throw new Error(`Add at most $${MAX_SALES_TOTAL.toLocaleString()} at a time`);
-  const cents = Math.round(dollars * 100);
-  const chunks: number[] = [];
-  for (let left = cents; left > 0; left -= MAX_SALE_CENTS) chunks.push(Math.min(left, MAX_SALE_CENTS));
-  const last = chunks.length - 1;
-  if (last > 0 && (chunks[last] ?? 0) < MIN_SALE_CENTS) {
-    chunks[last - 1] = (chunks[last - 1] ?? 0) - MIN_SALE_CENTS;
-    chunks[last] = (chunks[last] ?? 0) + MIN_SALE_CENTS;
-  }
-  // Ten at a time keeps well under Stripe's test-mode rate limit.
-  for (let i = 0; i < chunks.length; i += 10) {
-    await Promise.all(
-      chunks.slice(i, i + 10).map((amount, j) =>
-        stripe(secretKey, 'POST', '/v1/payment_intents', {
-          amount,
-          currency: 'usd',
-          payment_method: 'pm_card_bypassPending',
-          confirm: 'true',
-          'automatic_payment_methods[enabled]': 'true',
-          'automatic_payment_methods[allow_redirects]': 'never',
-          description: `oracle-test demo sale ${i + j + 1}`,
-        }),
-      ),
-    );
-  }
-  return { count: chunks.length, cents };
-};
-
-/** The Accounts v2 API version Stripe named when it refused the v1 call. */
+/** The Stripe API version for v2 requests. */
 const STRIPE_V2_VERSION = '2026-10-28.endive';
 
 /** A JSON request to Stripe's v2 API (bearer auth, Stripe-Version header). */
@@ -142,7 +93,7 @@ type V2Account = {
  * says is still missing. Test mode only.
  * https://docs.stripe.com/api/v2/core/accounts/create
  */
-export const createTestBusiness = async (
+const createTestBusiness = async (
   platformKey: string,
   name: string,
 ): Promise<{ id: string; active: boolean; missing: string[] }> => {
@@ -173,7 +124,8 @@ export const createTestBusiness = async (
       `/v2/core/accounts/${account.id}?include=configuration.merchant&include=requirements`,
     );
   let current = account;
-  const deadline = Date.now() + 20_000;
+  // Stripe takes a minute or two to verify a new test business.
+  const deadline = Date.now() + 180_000;
   while (current.configuration?.merchant?.capabilities?.card_payments?.status !== 'active' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 2000));
     current = await read();
@@ -188,7 +140,8 @@ export const createTestBusiness = async (
 
 /**
  * Fill what Stripe asked for before a new test business can take card
- * payments, with Stripe's test-mode values (date of birth 1901-01-01 verifies;
+ * payments, with Stripe's test-mode values (date of birth 1901-01-01 and the
+ * file_identity_document_success document verify;
  * https://accessible.stripe.com validates; routing 110000000 is Stripe's test
  * bank). Returns notes on anything Stripe refused.
  */
@@ -211,6 +164,10 @@ const completeTestBusiness = async (platformKey: string, id: string): Promise<st
           postal_code: '94111',
         },
         id_numbers: [{ type: 'us_ssn', value: '000000000' }],
+        // Stripe's test identity document that always verifies.
+        documents: {
+          primary_verification: { type: 'front_back', front_back: { front: 'file_identity_document_success' } },
+        },
       },
     },
     defaults: { profile: { business_url: 'https://accessible.stripe.com' } },
@@ -233,25 +190,59 @@ const completeTestBusiness = async (platformKey: string, id: string): Promise<st
   return notes;
 };
 
-/** Refund up to `cents` of the newest payments on the account `auth` acts for. Returns cents refunded. */
-export const refundSales = async (auth: StripeAuth, cents: number): Promise<number> => {
-  let left = cents;
-  let startingAfter: string | undefined;
-  while (left > 0) {
-    const page = await stripe<{
-      data: { id: string; amount: number; amount_refunded: number; status: string }[];
-      has_more: boolean;
-    }>(auth, 'GET', '/v1/charges', { limit: 100, ...(startingAfter ? { starting_after: startingAfter } : {}) });
-    for (const charge of page.data) {
-      const open = charge.status === 'succeeded' ? charge.amount - charge.amount_refunded : 0;
-      if (open <= 0 || left <= 0) continue;
-      const amount = Math.min(open, left);
-      await stripe(auth, 'POST', '/v1/refunds', { charge: charge.id, amount });
-      left -= amount;
+/**
+ * A new connected test business the platform can debit (it carries the
+ * business's losses) with payouts on. Each deployment gets its own, so its
+ * Stripe Dashboard shows only this demo's sales, payouts and debits.
+ */
+export const testBusiness = async (key: string): Promise<string> => {
+  const day = new Date().toISOString().slice(0, 10);
+  const created = await createTestBusiness(key, `Lending example merchant ${day}`);
+  if (!created.active) throw new Error(`the new test business is not active yet: ${created.missing.join('; ')}`);
+  return created.id;
+};
+
+/**
+ * Test sales of `cents` that settle at once, then a payout of what they added to
+ * the business's balance: the sales less Stripe's fees, or less if earlier
+ * activity (a repayment debit) left the balance lower. Returns the payout.
+ */
+export const salesAndPayout = async (
+  key: string,
+  account: string,
+  cents: number,
+): Promise<{ id: string; cents: number }> => {
+  const auth = { key, account };
+  await stripe(auth, 'POST', '/v1/payment_intents', {
+    amount: cents,
+    currency: 'usd',
+    payment_method: 'pm_card_bypassPending', // Stripe's test card whose funds are available at once
+    'automatic_payment_methods[enabled]': 'true',
+    'automatic_payment_methods[allow_redirects]': 'never',
+    confirm: 'true',
+  });
+  // The sale's funds can take a few seconds to count toward payouts.
+  for (let attempt = 1; ; attempt++) {
+    const balance = await stripe<{ available: { amount: number; currency: string }[] }>(auth, 'GET', '/v1/balance', {});
+    const available = balance.available.find((b) => b.currency === 'usd')?.amount ?? 0;
+    const amount = Math.min(cents, available);
+    // Stripe's fee is a few percent; much less than that means the sale hasn't settled yet.
+    if (amount >= cents * 0.9 || (attempt >= 6 && amount > 0)) {
+      const payout = await stripe<{ id: string }>(auth, 'POST', '/v1/payouts', { amount, currency: 'usd' });
+      return { id: payout.id, cents: amount };
     }
-    const last = page.data.at(-1);
-    if (!page.has_more || !last) break;
-    startingAfter = last.id;
+    if (attempt >= 6) throw new Error('the test sales did not reach the Stripe balance');
+    await new Promise((r) => setTimeout(r, 5000));
   }
-  return cents - left;
+};
+
+/** The bank account a business's payouts go to. */
+export const payoutBank = async (key: string, account: string): Promise<string> => {
+  const list = await stripe<{
+    data: { id: string; object: string; currency: string; default_for_currency: boolean }[];
+  }>(key, 'GET', `/v1/accounts/${account}/external_accounts`, { limit: 10, object: 'bank_account' });
+  // USD payouts go to the account marked default for USD.
+  const bank = list.data.find((a) => a.object === 'bank_account' && a.currency === 'usd' && a.default_for_currency);
+  if (!bank) throw new Error('the test business has no bank account for payouts');
+  return bank.id;
 };

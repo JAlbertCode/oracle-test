@@ -1,6 +1,7 @@
-// A witness backed by a local secp256k1 test key: it signs Reclaim claim data
-// the way a real witness does, so the attestor's checks run unchanged, but it
-// fetches nothing. Copied from Thoth's packages/zk-tls/test/helpers/witness.ts (MIT).
+// An offline stand-in for a Reclaim witness, for tests: it signs Reclaim claim
+// data with a local secp256k1 key using attestor-core's own signing helpers,
+// so Thoth's attestors verify it exactly as they would a live witness's
+// evidence. It fetches nothing; the test says what the response disclosed.
 import {
   canonicalStringify,
   createSignDataForClaim,
@@ -10,10 +11,8 @@ import {
 } from '@reclaimprotocol/attestor-core';
 import type { ProviderClaimData, ZkFetchEvidence } from '@thoth/zk-tls';
 
-const scheme = SIGNATURES[SelectedServiceSignatureType];
-const OWNER = '0x445541beb656e0f2359cae936fda3c404c409194';
-
-export type Observation = {
+/** What a witness would have seen: the disclosed values, when, and the signed request. */
+type Observation = {
   values: Readonly<Record<string, string>>;
   timestampS: number;
   parameters: Readonly<Record<string, unknown>>;
@@ -21,31 +20,29 @@ export type Observation = {
 };
 
 export const testWitness = (privateKey: string) => {
-  const address = scheme.getAddress(scheme.getPublicKey(privateKey));
-  return {
-    address,
-    sign: async (observation: Observation): Promise<ZkFetchEvidence> => {
-      const info = {
-        provider: 'http',
-        parameters: canonicalStringify(observation.parameters),
-        context: canonicalStringify({
-          ...observation.context,
-          extractedParameters: observation.values,
-        }),
-      };
-      const claim: ProviderClaimData = {
-        ...info,
-        owner: OWNER,
-        timestampS: observation.timestampS,
-        identifier: getIdentifierFromClaimInfo(info),
-        epoch: 1,
-      };
-      const signature = await scheme.sign(new TextEncoder().encode(createSignDataForClaim(claim)), privateKey);
-      return {
-        claim,
-        signatureHex: `0x${Buffer.from(signature).toString('hex')}`,
-        attestorAddress: address,
-      };
-    },
+  const signer = SIGNATURES[SelectedServiceSignatureType];
+  const address = signer.getAddress(signer.getPublicKey(privateKey));
+
+  const sign = async ({ values, timestampS, parameters, context }: Observation): Promise<ZkFetchEvidence> => {
+    const provider = 'http';
+    const serializedParameters = canonicalStringify(parameters);
+    const serializedContext = canonicalStringify({ ...context, extractedParameters: values });
+    const claim: ProviderClaimData = {
+      provider,
+      parameters: serializedParameters,
+      context: serializedContext,
+      owner: address,
+      timestampS,
+      identifier: getIdentifierFromClaimInfo({
+        provider,
+        parameters: serializedParameters,
+        context: serializedContext,
+      }),
+      epoch: 1,
+    };
+    const signature = await signer.sign(new TextEncoder().encode(createSignDataForClaim(claim)), privateKey);
+    return { claim, signatureHex: `0x${Buffer.from(signature).toString('hex')}`, attestorAddress: address };
   };
+
+  return { address, sign };
 };

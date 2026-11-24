@@ -1,41 +1,25 @@
-// One command for the live demo: `npm run dev`.
-// Starts the two Reclaim witnesses from the sibling Thoth checkout, waits for
-// them, then runs the demo.
-// Ctrl-C stops everything.
-//
-// Settings (environment or .env): WITNESS_PORT_A / WITNESS_PORT_B (default
-// 8101 / 8102), PORT (3000), THOTH_DIR (../thoth).
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+// `npm run dev`: everything the lending page needs, in one command.
+//   1. Checks Thoth is installed and the contracts are built (builds them if not).
+//   2. Starts Thoth's two local Reclaim witnesses and waits for them.
+//   3. Starts the platform service (network/server.ts) and the page (Vite).
+// Ctrl-C stops everything. The proof server runs separately (see README).
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-try {
-  process.loadEnvFile(new URL('../.env', import.meta.url));
-} catch {
-  // No .env: settings come from the shell.
-}
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const thoth = resolve(process.env.THOTH_DIR ?? join(root, '..', 'thoth'));
-const witnessScript = join(thoth, 'packages', 'zk-tls', 'scripts', 'start-witnesses.sh');
-const portA = process.env.WITNESS_PORT_A ?? '8101';
-const portB = process.env.WITNESS_PORT_B ?? '8102';
-const port = process.env.PORT ?? '3000';
-// Reclaim's witnesses log each claim's extracted values at info level
-// (attestor-core src/server/utils/assert-valid-claim-request.ts), which would
-// write balances to their log files. Keep logs at warn unless asked otherwise.
-const logLevel = process.env.LOG_LEVEL ?? 'warn';
+const WITNESS_PORTS = [8101, 8102];
 
-const log = (msg) => console.log(`[dev] ${msg}`);
-const fail = (msg) => {
-  console.error(`[dev] ${msg}`);
+const log = (message) => console.log(`[dev] ${message}`);
+const fail = (message) => {
+  console.error(`[dev] ${message}`);
   process.exit(1);
 };
 
-const answers = async (p) => {
+const answers = async (url) => {
   try {
-    return (await fetch(`http://localhost:${p}/address`, { signal: AbortSignal.timeout(1000) })).ok;
+    return (await fetch(url, { signal: AbortSignal.timeout(1500) })).ok;
   } catch {
     return false;
   }
@@ -48,7 +32,7 @@ const stop = (code = 0) => {
   stopping = true;
   for (const child of children) {
     try {
-      process.kill(-child.pid, 'SIGTERM'); // whole process group
+      process.kill(-child.pid, 'SIGTERM'); // the whole process group
     } catch {
       // already gone
     }
@@ -58,8 +42,8 @@ const stop = (code = 0) => {
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 
-const run = (name, cmd, args, opts = {}) => {
-  const child = spawn(cmd, args, { ...opts, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+const start = (name, cmd, args) => {
+  const child = spawn(cmd, args, { cwd: root, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
   const prefix = (stream, out) =>
     stream.on('data', (buf) => {
       for (const line of buf.toString().split('\n')) if (line.trim()) out.write(`[${name}] ${line}\n`);
@@ -73,36 +57,48 @@ const run = (name, cmd, args, opts = {}) => {
     }
   });
   children.push(child);
-  return child;
 };
 
-if (!existsSync(witnessScript)) fail(`no witness script at ${witnessScript}; set THOTH_DIR`);
-for (const p of [portA, portB]) {
-  if (await answers(p)) fail(`something already answers on port ${p}; set WITNESS_PORT_A/B to free ports`);
-}
-
-log(`starting witnesses on ${portA} and ${portB}`);
-run('witnesses', 'bash', [witnessScript], {
-  cwd: join(thoth, 'packages', 'zk-tls'),
-  env: { ...process.env, LOG_LEVEL: logLevel, WITNESS_PORT_A: portA, WITNESS_PORT_B: portB },
-});
-
-const deadline = Date.now() + 180_000;
-while (!((await answers(portA)) && (await answers(portB)))) {
-  if (stopping) process.exit(1);
-  if (Date.now() > deadline) {
-    fail('witnesses did not come up within 3 minutes');
+const waitFor = async (what, check, seconds) => {
+  const deadline = Date.now() + seconds * 1000;
+  while (!(await check())) {
+    if (stopping) process.exit(1);
+    if (Date.now() > deadline) fail(`${what} did not come up within ${seconds} s`);
+    await new Promise((r) => setTimeout(r, 1000));
   }
-  await new Promise((r) => setTimeout(r, 1000));
-}
-log('witnesses ready');
+};
 
-run('demo', 'npm', ['run', 'demo'], {
-  cwd: root,
-  env: {
-    ...process.env,
-    LOG_LEVEL: logLevel,
-    PORT: port,
-    WITNESS_URLS: `ws://localhost:${portA}/ws,ws://localhost:${portB}/ws`,
-  },
-});
+execFileSync('node', ['scripts/thoth.mjs', 'check'], { cwd: root, stdio: 'inherit' });
+if (!process.env.WALLET_SEED) fail('set WALLET_SEED to the operator wallet seed (see README)');
+// Build the contracts' keys on the first run, and again whenever a contract source is newer than its build.
+const built = join(root, 'network', '.build', 'p2p_lending', 'compiler', 'contract-info.json');
+const sources = readdirSync(join(root, 'contract', 'src'), { recursive: true })
+  .filter((f) => String(f).endsWith('.compact'))
+  .map((f) => statSync(join(root, 'contract', 'src', String(f))).mtimeMs);
+if (!existsSync(built) || Math.max(...sources) > statSync(built).mtimeMs) {
+  const first = !existsSync(built);
+  log(`building the contracts with their keys (${first ? 'first run' : 'a contract changed'}, a few minutes)`);
+  execFileSync('npm', ['run', '-s', 'compact:network'], { cwd: root, stdio: 'inherit' });
+  if (!first)
+    log(
+      'contracts already deployed keep their old code: delete network/.state/<network>/operator.json to deploy fresh',
+    );
+}
+const proofServer = process.env.PROOF_SERVER_URL ?? 'http://127.0.0.1:6300';
+if (!(await answers(`${proofServer}/version`))) fail(`no proof server at ${proofServer}; start it first (see README)`);
+for (const port of WITNESS_PORTS) {
+  if (await answers(`http://localhost:${port}/address`)) fail(`something already answers on port ${port}`);
+}
+
+log('starting the witnesses');
+start('witnesses', 'node', ['scripts/thoth.mjs', 'witnesses']);
+await waitFor(
+  'the witnesses',
+  async () => (await Promise.all(WITNESS_PORTS.map((p) => answers(`http://localhost:${p}/address`)))).every(Boolean),
+  300,
+);
+
+log('starting the platform service and the page');
+start('platform', 'npx', ['tsx', 'network/server.ts']);
+start('web', 'npx', ['vite', '--config', 'web/vite.config.ts']);
+log('open http://localhost:5173');

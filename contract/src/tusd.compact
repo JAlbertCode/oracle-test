@@ -1,0 +1,9 @@
+// A test stablecoin for the lending demo: anyone may mint tUSD to any address.
+// Stands in for a real stablecoin contract; never use this pattern for value.
+pragma language_version >= 0.22;
+
+import CompactStandardLibrary;
+
+export circuit faucet(amount: Uint<64>, to: Bytes<32>): [] {
+  mintUnshieldedToken(pad(32, "oracle-test:tUSD"), disclose(amount), right<ContractAddress, UserAddress>(UserAddress { bytes: disclose(to) }));
+}

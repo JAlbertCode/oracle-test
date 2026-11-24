@@ -1,0 +1,322 @@
+// Peer-to-peer lending against verified Stripe cash flow.
+//
+// A merchant on the operator's Stripe Connect platform links its bank account,
+// records paid payouts and asks for a loan; lenders fund it in a stablecoin
+// (tusd.compact in the demo); the operator pays the merchant in fiat
+// off-chain, collects repayments by debiting the merchant's Stripe balance, and
+// returns them here, where each lender claims a pro-rata share.
+//
+// Every Stripe fact arrives as a Thoth zkFetch claim signed by N of M
+// attestors (verified by submitClaim, then applied), one of three policies:
+//   link:   a bank account (ba_) and the Stripe account that owns it (acct_)
+//   payout: a paid, card-funded USD payout: amount, created, po_, ba_
+//   debit:  a succeeded USD account debit: amount, created, py_, loan id, acct_
+// The operator's word is never needed for these numbers. Each payout counts
+// once, ever; each loan consumes every payout recorded before it; each debit
+// counts once, against the loan its metadata names, and only if it came from
+// that loan's merchant account. Repayments collected but not returned within
+// the grace period are covered from the operator's bond.
+//
+// Claim layout: V = 2 numbers, W = 3 byte values (B = 6 halves), so
+// K = 2*2 + 2*6 + 14 = 30. 2-of-3 attestors.
+pragma language_version >= 0.22;
+
+import CompactStandardLibrary;
+
+import "./thoth/attestation"<30, 2, 6, 2, 3> prefix A_;
+
+import "./thoth/attestor_registry"<3, 30> prefix R_;
+
+export { A_Claim, A_ClaimEntry };
+
+export { A_appId, A_policyHashes, A_claimsVault, A_nullifiers };
+
+export struct Merchant {
+  account: Bytes<32>; // the Stripe account id (acct_), a random Stripe identifier
+  owner: Field; // Thoth vault pseudonym of the holder that linked the bank account
+  unused: Uint<64>; // cents of recorded payouts not yet behind a loan
+}
+
+export struct Loan {
+  bank: Bytes<32>; // the merchant's bank account id (ba_), a random Stripe identifier
+  backedBy: Uint<64>; // cents of verified payouts this loan consumed
+  principal: Uint<64>;
+  totalDue: Uint<64>;
+  funded: Uint<64>;
+  remitted: Uint<64>; // tUSD returned to this contract for lenders
+  fundBy: Uint<64>;
+  dueBy: Uint<64>;
+  active: Boolean; // fully funded and paid out to the operator
+}
+
+/// Proven repayments of one funded loan, created when the loan fills. Kept
+/// apart from `Loan` so recording a repayment stays a small circuit.
+export struct Collection {
+  account: Bytes<32>; // the merchant's Stripe account id, which every debit must come from
+  collected: Uint<64>; // cents of proven Stripe debits
+  lastCollectedAt: Uint<64>;
+}
+
+export struct Position {
+  amount: Uint<64>;
+  claimed: Uint<64>;
+}
+
+export sealed ledger linkPolicy: Bytes<32>;
+export sealed ledger payoutPolicy: Bytes<32>;
+export sealed ledger debitPolicy: Bytes<32>;
+export sealed ledger operator: Bytes<32>; // the operator's unshielded address
+export sealed ledger stablecoin: Bytes<32>; // token type lenders fund and are repaid in
+export sealed ledger graceSeconds: Uint<64>;
+export sealed ledger minPayoutAge: Uint<64>; // seconds since the payout was made; about 4 days in production
+
+export ledger merchants: Map<Bytes<32>, Merchant>;
+export ledger countedPayouts: Set<Bytes<32>>;
+export ledger countedDebits: Set<Bytes<32>>;
+export ledger loans: Map<Bytes<32>, Loan>;
+export ledger collections: Map<Bytes<32>, Collection>; // funded loans only
+export ledger positions: Map<Bytes<32>, Position>;
+export ledger bond: Uint<64>;
+
+witness seedAppId(): Bytes<32>;
+witness seedPolicies(): Vector<3, Bytes<32>>;
+witness seedOperator(): Bytes<32>;
+witness seedGrace(): Uint<64>;
+witness seedStablecoin(): Bytes<32>;
+witness seedMinPayoutAge(): Uint<64>;
+
+constructor() {
+  A_appId = disclose(seedAppId());
+  A_freshnessWindow = disclose(3600);
+  A_maxWindow = disclose(300);
+  const p = seedPolicies();
+  linkPolicy = disclose(p[0]);
+  payoutPolicy = disclose(p[1]);
+  debitPolicy = disclose(p[2]);
+  for (const h of p) {
+    A_policyHashes.insert(disclose(h));
+  }
+  operator = disclose(seedOperator());
+  graceSeconds = disclose(seedGrace());
+  stablecoin = disclose(seedStablecoin());
+  minPayoutAge = disclose(seedMinPayoutAge());
+  R_initRegistry();
+}
+
+
+pure circuit value0(c: A_Claim): Bytes<32> {
+  return Bytes[...c.byteHalves[0], ...c.byteHalves[1]];
+}
+
+pure circuit value1(c: A_Claim): Bytes<32> {
+  return Bytes[...c.byteHalves[2], ...c.byteHalves[3]];
+}
+
+pure circuit value2(c: A_Claim): Bytes<32> {
+  return Bytes[...c.byteHalves[4], ...c.byteHalves[5]];
+}
+
+/// A lender's position key in `positions`.
+/// tUSD has 6 decimals, as wallets assume for unshielded tokens; the contract
+/// counts cents, so 1 cent is 10,000 token units.
+pure circuit tokens(cents: Uint<64>): Uint<128> {
+  return (cents * 10000) as Uint<128>;
+}
+
+export pure circuit positionKey(loanId: Bytes<32>, lender: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([loanId, lender]);
+}
+
+/// Verify a Thoth claim's N-of-M signatures and store it in the vault under
+/// its id. Every Stripe fact is submitted this way first, then applied by
+/// linkBank, recordPayout or recordRepayment, which open the stored claim. One
+/// verifying circuit keeps the large proving key to one.
+export circuit submitClaim(): [] {
+  A_verifyAttestation();
+}
+
+/// Link a bank account to the Stripe account that owns it. The linking holder
+/// becomes the merchant's owner.
+export circuit linkBank(id: Bytes<32>): [] {
+  const c = A_openClaim(id);
+  assert(c.policyHash == linkPolicy, "Not a link claim");
+  assert(c.bytePresent[2] && c.bytePresent[4], "Link fields missing");
+  const bank = disclose(value1(c));
+  const account = disclose(value2(c));
+  const holder = A_claimsVault.lookup(disclose(id)).holder;
+  assert(!merchants.member(bank), "Bank account already linked");
+  merchants.insert(bank, Merchant { account: account, owner: holder, unused: 0 });
+}
+
+/// Count a paid payout once, for the bank account it went to. It must have been
+/// made at least minPayoutAge ago (in production, time to arrive plus the days in
+/// which a paid payout can still fail) and at most 90 days ago. The age counts
+/// from creation, not Stripe's arrival date, which can be the next day.
+export circuit recordPayout(id: Bytes<32>): [] {
+  const c = A_openClaim(id);
+  assert(c.policyHash == payoutPolicy, "Not a payout claim");
+  assert(c.present[0] && c.present[1] && c.bytePresent[0] && c.bytePresent[2], "Payout fields missing");
+  const payout = disclose(value0(c));
+  const bank = disclose(value1(c));
+  const created = disclose(c.values[1]);
+  assert(blockTimeGte((created + minPayoutAge) as Uint<64>), "Payout too recent");
+  assert(blockTimeLt((created + 7776000) as Uint<64>), "Payout too old");
+  assert(merchants.member(bank), "Bank account not linked");
+  assert(!countedPayouts.member(payout), "Payout already counted");
+  countedPayouts.insert(payout);
+  const m = merchants.lookup(bank);
+  merchants.insert(bank, Merchant { account: m.account, owner: m.owner, unused: (m.unused + disclose(c.values[0])) as Uint<64> });
+}
+
+/// Ask for a loan of at most half the merchant's unused payouts. The caller
+/// proves it owns the merchant by opening the link claim. The loan consumes
+/// every unused payout, so no payout backs two loans.
+export circuit requestLoan(
+  linkId: Bytes<32>,
+  loanId: Bytes<32>,
+  principal: Uint<64>,
+  totalDue: Uint<64>,
+  fundBy: Uint<64>,
+  dueBy: Uint<64>
+): [] {
+  const c = A_openClaim(linkId);
+  assert(c.policyHash == linkPolicy, "Not a link claim");
+  const bank = disclose(value1(c));
+  assert(merchants.member(bank), "Bank account not linked");
+  const m = merchants.lookup(bank);
+  assert(m.owner == A_claimsVault.lookup(disclose(linkId)).holder, "Not the merchant");
+  const p = disclose(principal);
+  assert(p > 0, "Empty loan");
+  assert(p * 2 <= m.unused, "Above the credit limit");
+  assert(disclose(totalDue) >= p, "Total due below principal");
+  assert(!loans.member(disclose(loanId)), "Loan id taken");
+  // The loan uses twice its principal in payouts; the rest stays available for later loans.
+  const backing = (p * 2) as Uint<64>;
+  merchants.insert(bank, Merchant { account: m.account, owner: m.owner, unused: (m.unused - backing) as Uint<64> });
+  loans.insert(disclose(loanId), Loan {
+    bank: bank, backedBy: backing, principal: p, totalDue: disclose(totalDue), funded: 0, remitted: 0,
+    fundBy: disclose(fundBy), dueBy: disclose(dueBy), active: false
+  });
+}
+
+/// Fund part of an open loan in tUSD. When the loan is full, the principal
+/// goes to the operator, who pays the merchant in fiat.
+export circuit fund(loanId: Bytes<32>, amount: Uint<64>, lender: Bytes<32>): [] {
+  const id = disclose(loanId);
+  const a = disclose(amount);
+  assert(loans.member(id), "Unknown loan");
+  const l = loans.lookup(id);
+  assert(!l.active, "Loan already funded");
+  assert(blockTimeLt(l.fundBy), "Funding closed");
+  assert(a > 0 && l.funded + a <= l.principal, "Over the principal");
+  receiveUnshielded(stablecoin, tokens(a));
+  const k = positionKey(id, disclose(lender));
+  const before = positions.member(k) ? positions.lookup(k).amount : 0;
+  positions.insert(k, Position { amount: (before + a) as Uint<64>, claimed: 0 });
+  const funded = (l.funded + a) as Uint<64>;
+  const full = funded == l.principal;
+  loans.insert(id, Loan {
+    bank: l.bank, backedBy: l.backedBy, principal: l.principal, totalDue: l.totalDue, funded: funded,
+    remitted: l.remitted, fundBy: l.fundBy, dueBy: l.dueBy, active: full
+  });
+  if (full) {
+    collections.insert(id, Collection { account: merchants.lookup(l.bank).account, collected: 0, lastCollectedAt: 0 });
+    sendUnshielded(stablecoin, tokens(l.principal), right<ContractAddress, UserAddress>(UserAddress { bytes: operator }));
+  }
+}
+
+/// Return a lender's tUSD from a loan that did not fill by its deadline.
+export circuit refund(loanId: Bytes<32>, lender: Bytes<32>): [] {
+  const id = disclose(loanId);
+  const l = loans.lookup(id);
+  assert(!l.active, "Loan was funded");
+  assert(blockTimeGte(l.fundBy), "Funding still open");
+  const k = positionKey(id, disclose(lender));
+  const pos = positions.lookup(k);
+  assert(pos.amount > 0, "Nothing to refund");
+  positions.insert(k, Position { amount: 0, claimed: 0 });
+  sendUnshielded(stablecoin, tokens(pos.amount), right<ContractAddress, UserAddress>(UserAddress { bytes: disclose(lender) }));
+}
+
+/// Count a Stripe debit once, as a repayment of the loan its metadata names.
+/// It must come from that loan's merchant account.
+export circuit recordRepayment(id: Bytes<32>): [] {
+  const c = A_openClaim(id);
+  assert(c.policyHash == debitPolicy, "Not a debit claim");
+  assert(c.present[0] && c.present[1] && c.bytePresent[0] && c.bytePresent[2] && c.bytePresent[4], "Debit fields missing");
+  const debit = disclose(value0(c));
+  const loanId = disclose(value1(c));
+  assert(!countedDebits.member(debit), "Debit already counted");
+  assert(collections.member(loanId), "Loan not funded");
+  const col = collections.lookup(loanId);
+  assert(col.account == disclose(value2(c)), "Debit from another account");
+  countedDebits.insert(debit);
+  const created = disclose(c.values[1]);
+  collections.insert(loanId, Collection {
+    account: col.account,
+    collected: (col.collected + disclose(c.values[0])) as Uint<64>,
+    lastCollectedAt: created > col.lastCollectedAt ? created : col.lastCollectedAt
+  });
+}
+
+/// Return collected repayments to the contract in tUSD.
+export circuit remit(loanId: Bytes<32>, amount: Uint<64>): [] {
+  const id = disclose(loanId);
+  const a = disclose(amount);
+  const l = loans.lookup(id);
+  assert(l.active, "Loan not funded");
+  receiveUnshielded(stablecoin, tokens(a));
+  loans.insert(id, Loan {
+    bank: l.bank, backedBy: l.backedBy, principal: l.principal, totalDue: l.totalDue, funded: l.funded,
+    remitted: (l.remitted + a) as Uint<64>, fundBy: l.fundBy, dueBy: l.dueBy, active: true
+  });
+}
+
+/// The operator's bond, in tUSD.
+export circuit postBond(amount: Uint<64>): [] {
+  const a = disclose(amount);
+  receiveUnshielded(stablecoin, tokens(a));
+  bond = (bond + a) as Uint<64>;
+}
+
+/// Anyone may call: once the grace period has passed since the last proven
+/// debit, cover what was collected but not returned from the bond.
+export circuit slash(loanId: Bytes<32>): [] {
+  const id = disclose(loanId);
+  const l = loans.lookup(id);
+  assert(collections.member(id), "Nothing outstanding");
+  const col = collections.lookup(id);
+  assert(l.remitted < col.collected, "Nothing outstanding");
+  assert(blockTimeGte((col.lastCollectedAt + graceSeconds) as Uint<64>), "Grace period not over");
+  const shortfall = (col.collected - l.remitted) as Uint<64>;
+  const take = shortfall < bond ? shortfall : bond;
+  assert(take > 0, "Bond empty");
+  bond = (bond - take) as Uint<64>;
+  loans.insert(id, Loan {
+    bank: l.bank, backedBy: l.backedBy, principal: l.principal, totalDue: l.totalDue, funded: l.funded,
+    remitted: (l.remitted + take) as Uint<64>, fundBy: l.fundBy, dueBy: l.dueBy, active: true
+  });
+}
+
+/// Pay a lender its share of what has been returned so far. `entitled` is
+/// floor(remitted * amount / principal), computed off-chain and checked here.
+export circuit claim(loanId: Bytes<32>, lender: Bytes<32>, entitled: Uint<64>): [] {
+  const id = disclose(loanId);
+  const l = loans.lookup(id);
+  const k = positionKey(id, disclose(lender));
+  const pos = positions.lookup(k);
+  const e = disclose(entitled);
+  assert(e * l.principal <= l.remitted * pos.amount, "Claim above share");
+  assert(l.remitted * pos.amount < (e + 1) * l.principal, "Claim below share");
+  assert(e > pos.claimed, "Nothing to claim");
+  positions.insert(k, Position { amount: pos.amount, claimed: e });
+  sendUnshielded(stablecoin, tokens(e - pos.claimed), right<ContractAddress, UserAddress>(UserAddress { bytes: disclose(lender) }));
+}
+
+export pure circuit computeId(a: A_Claim, rand: Bytes<32>): Bytes<32> {
+  return A_computeId(a, rand);
+}
+
+export pure circuit holderCommitment(secret: Bytes<32>): Bytes<32> {
+  return A_holderCommitment(secret);
+}
